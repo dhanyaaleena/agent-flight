@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "agentflight",
+      "runtimeExecutable": ".venv/bin/agentflight",
+      "runtimeArgs": ["serve", "--port", "7400"],
+      "port": 7400
+    }
+  ]
+}
