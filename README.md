@@ -16,8 +16,11 @@ prove a fix works on the runs that actually failed:
 - **Turn the failure into a test.** Export the bad run's input with the fixed fork's outcome as an
   evalgate case, or export the whole recording and replay it in CI.
 
-It runs offline and needs no API key. The demo agent runs on a scripted model (more on that below), and
-any OpenAI-compatible endpoint works, including a local [Ollama](https://ollama.com).
+Connect your own app with three decorators. Agent Flight never runs your code itself: a **worker** next
+to your code replays and forks runs when you ask for them in the UI.
+
+It runs offline and needs no API key. The demo runs on a scripted model (more on that below), and any
+OpenAI-compatible endpoint works, including a local [Ollama](https://ollama.com).
 
 ## Run it
 
@@ -28,6 +31,13 @@ make serve     # builds the UI, then serves everything on http://127.0.0.1:7400
 ```
 
 For UI work, `make dev` runs the API with reload and the Vite dev server on http://localhost:5174.
+
+To see a connected app, with the server running:
+
+```bash
+make example   # sends 8 tickets through examples/pinecrest_app, an ordinary OpenAI-SDK agent
+make worker    # a worker for that app; now Replay and Fork work on its runs
+```
 
 ## The demo
 
@@ -56,6 +66,57 @@ A walk through it:
    new prompt against every run that failed, not just the one you looked at.
 6. **Export evalgate case** to keep it fixed.
 
+## Connect your app
+
+```bash
+pip install agentflight            # from this repo for now: pip install -e path/to/agent-flight
+export AGENTFLIGHT_URL=http://127.0.0.1:7400
+```
+
+```python
+import agentflight
+from openai import OpenAI
+
+client = agentflight.wrap(OpenAI())        # every chat.completions.create() is recorded
+
+@agentflight.tool                           # calls are recorded as tool steps
+def get_order(order_id: str) -> dict: ...
+
+@agentflight.tool(side_effect=True, sandbox=fake_refund)   # never re-run for real in a replay or fork
+def issue_refund(order_id: str, amount: float) -> dict: ...
+
+@agentflight.agent("support-agent", checks=my_checks)       # each call is one run
+def answer(ticket: dict) -> str: ...
+```
+
+Then run a worker wherever that code can run (your laptop, a container next to the app, CI):
+
+```bash
+agentflight worker myapp.support         # a module, or path/to/app.py
+```
+
+What each piece does:
+
+- **`wrap(client)`** records model calls from the OpenAI SDK or any OpenAI-compatible client (Ollama,
+  vLLM, Groq, Together, OpenRouter). Requests and responses are stored in a common shape, and the
+  original response object is kept so a replay hands your code back the same type.
+- **`@tool`** records a function's arguments and result, or the exception it raised (replays raise the
+  same type with the same arguments). `side_effect=True` tools run their `sandbox` in replays and forks,
+  or are stubbed if there is none.
+- **`@agent`** makes each call one run and sends it to Agent Flight in the background; your app never
+  waits on it. `checks(run)` flags incidents, `outcome(run)` says what the run did.
+- **`agentflight.init(redact=fn)`** runs on every run before it leaves the process. Strip personal data
+  there. `AGENTFLIGHT_DISABLED=1` turns recording off.
+- Outside a run, wrapped clients and tools behave exactly as before.
+
+**The worker** claims jobs from the server (`POST /api/worker/claim`), downloads the tape, runs your agent
+against it, and uploads the result. Forking with a new prompt or model works without changing your code:
+the worker swaps the system message and model in your app's own calls from the fork step on. Set
+`AGENTFLIGHT_API_KEY` on the server and the clients to require a key for uploads and workers.
+
+[`examples/pinecrest_app/app.py`](examples/pinecrest_app/app.py) is the demo agent rewritten as an
+ordinary app. The lines that connect it are marked `# agentflight`.
+
 ## How replay works
 
 Every call an agent makes goes through a session (`ctx.chat(...)` for the model, `ctx.tool(...)` for
@@ -77,7 +138,9 @@ step's **signature** is a hash of its kind, name and request.
 Replay is exact only if everything nondeterministic reaches the agent through the session. Read the
 clock, random numbers or the network through a tool, not directly.
 
-## Record your own agent
+## Write an agent natively
+
+Agents bundled with the server (like the demo) skip the worker: Agent Flight runs them in-process.
 
 ```python
 from agentflight import AgentSpec, Tool, register
@@ -129,7 +192,8 @@ This keeps the demo offline, free and identical on every machine. Set the model 
 ```bash
 agentflight serve [--port 7400]    # API + UI
 agentflight seed                   # replace the database with demo runs
-agentflight replay run-abc123.json # replay an exported tape; exits 1 if it diverges
+agentflight worker myapp.support   # replay and fork runs for an app's agents
+agentflight replay run-abc123.json [--app myapp.support]  # replay a tape; exits 1 if it diverges
 ```
 
 `agentflight replay` in CI fails the build when a code change alters how the agent handles a recorded
@@ -148,7 +212,12 @@ run. Exported evalgate suites run with
 | GET | `/api/diff?a=&b=` | Step alignment, first divergence, outcome changes |
 | GET | `/api/runs/{id}/export?format=tape\|evalgate` | Downloads |
 | GET/PUT | `/api/agents`, `/api/agents/{name}/config` | Agents and their saved prompt and model |
-| POST | `/api/agents/{name}/runs` | Run an agent live and record it |
+| POST | `/api/agents/{name}/runs` | Run a bundled agent live and record it |
+| GET | `/api/jobs/{id}` | A queued replay or fork, and its result |
+| POST | `/api/worker/claim`, `/api/worker/jobs/{id}/complete` | For workers |
+| POST | `/mock/v1/chat/completions` | OpenAI-compatible stand-in model used by the example app |
+
+Replays and forks of connected apps return `202` with a job instead of a run.
 
 ## Layout
 
@@ -157,12 +226,17 @@ src/agentflight/
   model.py      Run and Step, signatures
   session.py    the context agents run in: record, replay, fork, sandboxed side effects
   agents.py     AgentSpec, registry, execute / replay / fork
+  sdk.py        wrap(), @tool, @agent, run(): connect an existing app
+  worker.py     claims replay and fork jobs and runs them next to the app's code
+  openai_format.py  OpenAI payloads to and from the canonical step shape
+  mockllm.py    the scripted model behind an OpenAI-compatible endpoint
   diff.py       step alignment between two runs
   export.py     tape JSON and evalgate suites
   store.py      SQLite (data/agentflight.db)
   server.py     FastAPI
   llm.py        scripted and OpenAI-compatible model clients
   examples/support.py  the demo agent
+examples/pinecrest_app/  the same agent as an ordinary OpenAI-SDK app, connected with the SDK
 ui/             Vite + React + TypeScript, Motion, Lucide
 tests/          pytest
 ```
@@ -175,8 +249,10 @@ make test   # pytest + TypeScript type check
 
 ## Limits
 
-- The SDK is Python, and an agent has to make its calls through `ctx`. Calls made straight to a model
-  SDK aren't recorded.
-- Replay and fork run the agent's code inside the Agent Flight server, so the agent has to be importable
-  there. Runs from agents it doesn't know can be ingested and viewed, not replayed.
-- One SQLite file, no auth. It is a local tool for now.
+- The SDK is Python and sync only. It wraps OpenAI-style chat completions, without streaming; Anthropic's
+  SDK and async clients aren't wrapped yet. Model calls made through other clients aren't recorded.
+- Replay is exact only if everything nondeterministic goes through a wrapped client or a `@tool`.
+  Tools should take and return JSON data.
+- A connected app's runs can be replayed and forked only while a worker for it is running.
+- One SQLite file, and the UI's own endpoints have no auth (the API key covers uploads and workers). It is
+  a local tool for now, not a hosted service.

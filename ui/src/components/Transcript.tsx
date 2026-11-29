@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Bot, TriangleAlert, Wrench } from "lucide-react";
 import type { Run } from "../api";
-import { ms, sourceLabel, stepSummary } from "../format";
+import { inputTitle, inputWho, ms, sourceLabel, stepSummary } from "../format";
 import { Marked } from "./bits";
 
 function resultLine(r: unknown): string {
@@ -26,8 +26,8 @@ export function Transcript({ run, t, selected, onSelect }: { run: Run; t: number
       <h2 className="pane-title">Transcript</h2>
       <div className="transcript">
         <div className="bubble user">
-          <div className="who">{run.input.customer}</div>
-          {run.input.message}
+          <div className="who">{inputWho(run.input) ?? "input"}</div>
+          {inputTitle(run.input)}
         </div>
         {run.steps.map((s) => {
           const ahead = s.started_ms > t + 0.5;

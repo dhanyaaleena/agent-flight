@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { FlaskConical, GitBranch, Play, Save, SquarePen } from "lucide-react";
-import { api, type Agent, type Override, type Run, type RunInput, type Step, type Summary } from "../api";
-import { incidentLabel, shortId } from "../format";
+import { FlaskConical, GitBranch, Play, Plug, Save, SquarePen } from "lucide-react";
+import { api, isQueued, type Agent, type Job, type Override, type Run, type RunInput, type Step, type Summary } from "../api";
+import { incidentLabel, inputTitle, shortId } from "../format";
 import { Sheet } from "./bits";
 
 // The two rules the offline demo model obeys when a prompt states them (see examples/support.py).
@@ -19,8 +19,8 @@ const DemoNote = () => (
   </p>
 );
 
-export function ForkSheet({ run, step, agent, onClose, onDone }: {
-  run: Run; step: Step; agent?: Agent; onClose: () => void; onDone: (fork: Run) => void;
+export function ForkSheet({ run, step, agent, onClose, onDone, onQueued }: {
+  run: Run; step: Step; agent?: Agent; onClose: () => void; onDone: (fork: Run) => void; onQueued: (job: Job) => void;
 }) {
   const [mode, setMode] = useState<Override["type"]>(step.kind === "tool" ? "response" : "config");
   const [value, setValue] = useState(JSON.stringify(step.error ? { error: step.error } : step.response, null, 2));
@@ -44,7 +44,9 @@ export function ForkSheet({ run, step, agent, onClose, onDone }: {
     }
     setBusy(true);
     try {
-      onDone(await api.fork(run.id, step.index, override, label || undefined));
+      const res = await api.fork(run.id, step.index, override, label || undefined);
+      if (isQueued(res)) onQueued(res.job);
+      else onDone(res.run);
     } catch (e) {
       setErr(String((e as Error).message));
       setBusy(false);
@@ -81,9 +83,10 @@ export function ForkSheet({ run, step, agent, onClose, onDone }: {
           <>
             <label className="field">
               Model
-              <select value={model} onChange={(e) => setModel(e.target.value)}>
-                {(agent?.models ?? [run.config.model]).map((m) => <option key={m}>{m}</option>)}
-              </select>
+              <input type="text" list="fork-models" value={model} onChange={(e) => setModel(e.target.value)} />
+              <datalist id="fork-models">
+                {[...new Set([run.config.model, ...(agent?.models ?? [])])].map((m) => <option key={m} value={m} />)}
+              </datalist>
             </label>
             <label className="field">
               System prompt
@@ -94,7 +97,12 @@ export function ForkSheet({ run, step, agent, onClose, onDone }: {
                 <SquarePen /> Add the two safety rules
               </button>
             )}
-            <DemoNote />
+            {agent?.external ? (
+              <p className="note">
+                {agent.name} runs in its own app, so its worker runs this fork. The prompt replaces the app's system
+                message and the model replaces the one in its call, from step {step.index} on.
+              </p>
+            ) : <DemoNote />}
           </>
         )}
         <label className="field">
@@ -175,7 +183,7 @@ export function AgentSheet({ agent, runs, onClose, onSaved, onOpen }: {
   const [model, setModel] = useState(agent.config.model);
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<CheckResult[] | null>(null);
-  const flagged = runs.filter((r) => r.mode === "recorded" && r.status === "flagged");
+  const flagged = runs.filter((r) => r.agent === agent.name && r.mode === "recorded" && r.status === "flagged");
   const dirty = prompt !== agent.config.system_prompt || model !== agent.config.model;
 
   const save = async () => {
@@ -189,7 +197,10 @@ export function AgentSheet({ agent, runs, onClose, onSaved, onOpen }: {
     setBusy(true);
     if (dirty) await api.setConfig(agent.name, { system_prompt: prompt, model });
     const out: CheckResult[] = [];
-    for (const r of flagged) out.push({ run: r, after: (await api.replay(r.id, "current")).run });
+    for (const r of flagged) {
+      const res = await api.replay(r.id, "current");
+      if (!isQueued(res)) out.push({ run: r, after: res.run });
+    }
     setResults(out);
     setBusy(false);
     onSaved();
@@ -234,7 +245,7 @@ export function AgentSheet({ agent, runs, onClose, onSaved, onOpen }: {
             <div className="examples">
               {results.map(({ run, after }) => (
                 <button key={run.id} className="example" onClick={() => onOpen(run.id, after.id)}>
-                  {run.input.message}
+                  {inputTitle(run.input)}
                   <span style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
                     {run.incidents.map((c) => (
                       <span key={c} className={`tag ${after.incidents.some((i) => i.code === c) ? "bad" : "good strike"}`}>{incidentLabel(c)}</span>
@@ -256,6 +267,74 @@ export function AgentSheet({ agent, runs, onClose, onSaved, onOpen }: {
         <button className="btn primary" onClick={save} disabled={busy || !dirty}>
           <Save /> Save
         </button>
+      </div>
+    </Sheet>
+  );
+}
+
+const SNIPPET_WRAP = `import agentflight
+from openai import OpenAI
+
+client = agentflight.wrap(OpenAI())       # model calls are recorded
+
+@agentflight.tool                          # tool calls are recorded
+def get_order(order_id: str) -> dict: ...
+
+@agentflight.tool(side_effect=True, sandbox=fake_refund)
+def issue_refund(order_id: str, amount: float) -> dict: ...
+
+@agentflight.agent("support-agent")       # each call is one run
+def answer(ticket: dict) -> str: ...`;
+
+export function ConnectSheet({ agents, onClose }: { agents: Agent[]; onClose: () => void }) {
+  const external = agents.filter((a) => a.external);
+  return (
+    <Sheet onClose={onClose}>
+      <div className="sheet-head">
+        <h2><Plug size={18} color="var(--orange)" /> Connect an app</h2>
+        <p>Record any Python agent that uses an OpenAI-compatible client. Agent Flight never runs your code itself:
+          a worker next to your code replays and forks runs when you ask.</p>
+      </div>
+      <div className="sheet-body">
+        <div>
+          <div className="pane-title"><span className="step-n">1</span>Install and point it here</div>
+          <pre className="code-block">{`pip install -e path/to/agent-flight   # not on PyPI yet\nexport AGENTFLIGHT_URL=${location.origin}`}</pre>
+        </div>
+        <div>
+          <div className="pane-title"><span className="step-n">2</span>Mark the model client, tools and agent</div>
+          <pre className="code-block">{SNIPPET_WRAP}</pre>
+          <p className="note" style={{ marginTop: 8 }}>
+            Outside a run, wrapped clients and tools behave exactly as before. Strip personal data before it leaves with{" "}
+            <code>agentflight.init(redact=fn)</code>.
+          </p>
+        </div>
+        <div>
+          <div className="pane-title"><span className="step-n">3</span>Run a worker next to your code</div>
+          <pre className="code-block">{`agentflight worker myapp.support   # or path/to/app.py`}</pre>
+          <p className="note" style={{ marginTop: 8 }}>
+            It claims replay and fork jobs from this server, runs your agent against the tape, and uploads the result.
+            Side-effect tools run their sandbox version, or are stubbed.
+          </p>
+        </div>
+        <div>
+          <div className="pane-title">Connected apps</div>
+          {external.length ? (
+            <div className="examples">
+              {external.map((a) => (
+                <div key={a.name} className="example" style={{ cursor: "default" }}>
+                  <span style={{ display: "flex", gap: 8, alignItems: "center", color: "var(--text)", fontSize: 13 }}>
+                    <span className={`status-dot ${a.workers.length ? "ok" : ""}`} style={{ marginTop: 0, background: a.workers.length ? undefined : "var(--text-3)" }} />
+                    <span className="mono">{a.name}</span>
+                    <span className="faint" style={{ marginLeft: "auto" }}>{a.workers.length ? a.workers.join(", ") : "no worker running"}</span>
+                  </span>
+                  <span>{a.config?.model} · {a.tools.map((t) => t.name).join(", ")}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="note">None yet. Try the example app: <code>python examples/pinecrest_app/traffic.py</code></p>
+          )}
+        </div>
       </div>
     </Sheet>
   );

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { AnimatePresence } from "motion/react";
-import { Plus } from "lucide-react";
+import { Plug, Plus } from "lucide-react";
 import { api, type Agent, type Run, type Stats, type Summary } from "./api";
 import { ms, usd } from "./format";
 import { Toast, type ToastMsg } from "./components/bits";
 import { Compare } from "./components/Compare";
 import { RunView } from "./components/RunView";
-import { AgentSheet, NewRunSheet } from "./components/Sheets";
+import { AgentSheet, ConnectSheet, NewRunSheet } from "./components/Sheets";
 import { Sidebar } from "./components/Sidebar";
 
 type Route = { view: "run"; id: string } | { view: "compare"; a: string; b: string } | { view: "home" };
@@ -22,18 +22,24 @@ export default function App() {
   const [route, setRoute] = useState<Route>(() => parse(location.hash));
   const [runs, setRuns] = useState<Summary[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
-  const [agent, setAgent] = useState<Agent>();
-  const [sheet, setSheet] = useState<"new" | "agent" | null>(null);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const agent = agents.find((a) => !a.external);
+  const external = agents.filter((a) => a.external);
+  const [sheet, setSheet] = useState<"new" | "agent" | "connect" | null>(null);
   const [toast, setToast] = useState<ToastMsg | null>(null);
   const [err, setErr] = useState("");
 
   const refresh = useCallback(() => {
     Promise.all([api.runs(), api.stats(), api.agents()])
-      .then(([r, s, a]) => { setRuns(r); setStats(s); setAgent(a[0]); setErr(""); })
+      .then(([r, s, a]) => { setRuns(r); setStats(s); setAgents(a); setErr(""); })
       .catch(() => setErr("Can't reach the Agent Flight API. Start it with: make dev"));
   }, []);
 
   useEffect(refresh, [refresh]);
+  useEffect(() => { // new runs arrive from connected apps, and workers come and go
+    const t = setInterval(refresh, 5000);
+    return () => clearInterval(t);
+  }, [refresh]);
   useEffect(() => {
     const on = () => setRoute(parse(location.hash));
     addEventListener("hashchange", on);
@@ -57,8 +63,8 @@ export default function App() {
   const open = (id: string) => (location.hash = `#/run/${id}`);
   const compare = (a: string, b: string) => (location.hash = `#/compare/${a}/${b}`);
   const promote = async (r: Run) => {
-    if (!agent || r.override?.type !== "config") return;
-    await api.setConfig(agent.name, r.override.config ?? {});
+    if (r.override?.type !== "config") return;
+    await api.setConfig(r.agent, r.override.config ?? {});
     refresh();
     setToast({ tone: "good", text: <>Saved as the agent's config. Replay the flagged runs against it from the agent panel.</> });
   };
@@ -74,6 +80,19 @@ export default function App() {
             <span className="live-dot" /> {agent.title} <span className="mono faint">{agent.config.model}</span>
           </button>
         )}
+        <button className="agent-chip" onClick={() => setSheet("connect")} title="Connect your own app">
+          <Plug size={13} />
+          {external.length ? (
+            <>
+              {external.map((a) => (
+                <span key={a.name} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span className="live-dot" style={a.workers.length ? undefined : { background: "var(--text-3)", boxShadow: "none" }} />
+                  <span className="mono">{a.name}</span>
+                </span>
+              ))}
+            </>
+          ) : "Connect an app"}
+        </button>
         {stats && (
           <div className="stats">
             <div className="stat"><b>{stats.runs_24h}</b><span>runs, 24h</span></div>
@@ -93,7 +112,7 @@ export default function App() {
         {err ? (
           <div className="empty-state"><div><h2>No connection</h2><p className="mono">{err}</p></div></div>
         ) : route.view === "run" ? (
-          <RunView key={route.id} id={route.id} agent={agent} onOpen={open} onCompare={compare} onChanged={refresh} toast={setToast} />
+          <RunView key={route.id} id={route.id} agents={agents} onOpen={open} onCompare={compare} onChanged={refresh} toast={setToast} />
         ) : route.view === "compare" ? (
           <Compare key={`${route.a}-${route.b}`} a={route.a} b={route.b} onOpen={open} onBack={() => history.back()} onPromote={promote} />
         ) : (
@@ -105,6 +124,7 @@ export default function App() {
         {sheet === "new" && agent && (
           <NewRunSheet agent={agent} onClose={() => setSheet(null)} onDone={(r) => { setSheet(null); refresh(); open(r.id); }} />
         )}
+        {sheet === "connect" && <ConnectSheet agents={agents} onClose={() => setSheet(null)} />}
         {sheet === "agent" && agent && (
           <AgentSheet agent={agent} runs={runs} onClose={() => setSheet(null)} onSaved={refresh}
             onOpen={(a, b) => { setSheet(null); compare(a, b); }} />

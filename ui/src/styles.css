@@ -379,3 +379,9 @@ textarea:focus, select:focus, input:focus { border-color: var(--orange); box-sha
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.code-block { margin: 0; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--r); font: 400 12px/1.6 var(--mono); color: var(--text-2); white-space: pre; overflow-x: auto; }
+.code-block .c { color: var(--text-3); }
+.step-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--orange-soft); color: #ff8a57; font: 600 11px var(--mono); margin-right: 8px; }

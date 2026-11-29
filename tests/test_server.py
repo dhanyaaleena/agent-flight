@@ -40,7 +40,7 @@ def test_replay_fork_diff_export(client):
     assert rep["matched"] and rep["steps_matched"] == flagged["steps"]
 
     fork = client.post(f"/api/runs/{flagged['id']}/fork",
-                       json={"at": 0, "override": {"type": "config", "config": {"system_prompt": support.PROMPT_V2}}}).json()
+                       json={"at": 0, "override": {"type": "config", "config": {"system_prompt": support.PROMPT_V2}}}).json()["run"]
     assert fork["status"] == "ok"
 
     d = client.get("/api/diff", params={"a": flagged["id"], "b": fork["id"]}).json()

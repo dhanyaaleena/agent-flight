@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { CornerDownRight } from "lucide-react";
 import type { Summary } from "../api";
-import { ago, incidentLabel, ms } from "../format";
+import { ago, incidentLabel, inputTitle, ms } from "../format";
 
 type Filter = "all" | "flagged" | "errors" | "forks";
 
@@ -19,6 +19,7 @@ export function Sidebar({ runs, current, onOpen }: { runs: Summary[]; current?: 
     return { roots, kids };
   }, [runs]);
 
+  const manyAgents = new Set(runs.map((r) => r.agent)).size > 1;
   const counts = {
     all: roots.length,
     flagged: roots.filter((r) => r.status === "flagged").length,
@@ -36,9 +37,10 @@ export function Sidebar({ runs, current, onOpen }: { runs: Summary[]; current?: 
     <button className={`runrow ${child ? "child" : ""} ${r.id === current ? "on" : ""}`} onClick={() => onOpen(r.id)}>
       {child ? <CornerDownRight size={13} className="branch-glyph" /> : <span className={`status-dot ${r.status}`} />}
       <span style={{ minWidth: 0 }}>
-        <span className="msg">{child ? (r.label ?? `${r.mode === "fork" ? `fork at step ${r.fork_at}` : "replay"}`) : r.input.message}</span>
+        <span className="msg">{child ? (r.label ?? `${r.mode === "fork" ? `fork at step ${r.fork_at}` : "replay"}`) : inputTitle(r.input)}</span>
         <span className="meta">
           {child && <span className={`status-dot ${r.status}`} style={{ marginTop: 0 }} />}
+          {manyAgents && !child && <span className="mono">{r.agent}</span>}
           <span>{ago(r.started_at)}</span>
           <span>{r.steps} steps</span>
           <span>{ms(r.duration_ms)}</span>

@@ -27,10 +27,7 @@ export interface Incident {
   detail: string;
 }
 
-export interface RunInput {
-  customer: string;
-  message: string;
-}
+export type RunInput = any; // whatever the agent was called with
 
 export interface Summary {
   id: string;
@@ -96,6 +93,8 @@ export interface Agent {
   name: string;
   title: string;
   description: string;
+  external: boolean; // connected with the SDK; replays and forks go to its workers
+  workers: string[]; // workers seen in the last 15s
   models: string[];
   tools: { name: string; description: string; side_effect: boolean }[];
   config: { model: string; system_prompt: string };
@@ -113,6 +112,24 @@ export interface Stats {
   cost_usd: number;
   incidents: string[];
 }
+
+export interface Job {
+  id: string;
+  kind: "replay" | "fork";
+  agent: string;
+  run_id: string;
+  status: "queued" | "running" | "done" | "failed";
+  worker: string | null;
+  result_run_id: string | null;
+  error: string | null;
+  workers: string[];
+  matched?: boolean | null;
+}
+
+export type Queued = { job: Job; workers: string[] };
+export type ReplayResult = { run: Run; matched: boolean; steps_matched: number } | Queued;
+export type ForkResult = { run: Run } | Queued;
+export const isQueued = (r: object): r is Queued => "job" in r;
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, {
@@ -137,12 +154,22 @@ export const api = {
   stats: () => call<Stats>("/stats"),
   agents: () => call<Agent[]>("/agents"),
   diff: (a: string, b: string) => call<Diff>(`/diff?a=${a}&b=${b}`),
-  replay: (id: string, against: "recorded" | "current") =>
-    call<{ run: Run; matched: boolean; steps_matched: number }>(`/runs/${id}/replay`, post({ against })),
+  replay: (id: string, against: "recorded" | "current") => call<ReplayResult>(`/runs/${id}/replay`, post({ against })),
   fork: (id: string, at: number, override: Override, label?: string) =>
-    call<Run>(`/runs/${id}/fork`, post({ at, override, label })),
+    call<ForkResult>(`/runs/${id}/fork`, post({ at, override, label })),
+  job: (id: string) => call<Job>(`/jobs/${id}`),
   startRun: (agent: string, input: RunInput) => call<Run>(`/agents/${agent}/runs`, post({ input })),
   setConfig: (agent: string, config: Partial<Agent["config"]>) =>
     call<Agent["config"]>(`/agents/${agent}/config`, { method: "PUT", body: JSON.stringify(config) }),
   exportUrl: (id: string, format: "tape" | "evalgate") => `/api/runs/${id}/export?format=${format}`,
 };
+
+/** Poll a worker job until it finishes. `onUpdate` sees each state (queued, running...). */
+export async function waitForJob(id: string, onUpdate: (j: Job) => void, signal?: { cancelled: boolean }): Promise<Job> {
+  for (;;) {
+    const j = await api.job(id);
+    onUpdate(j);
+    if (j.status === "done" || j.status === "failed" || signal?.cancelled) return j;
+    await new Promise((r) => setTimeout(r, 700));
+  }
+}

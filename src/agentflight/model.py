@@ -45,6 +45,9 @@ class Step:
     # live: really called. tape: served from the recording. override: edited by a person
     # in a fork. sandbox: a side-effect tool run against a sandbox. stub: not run at all.
     source: str = "live"
+    # What an SDK wrapper needs to hand back the same object on replay: the response's type
+    # and data, or the exception's type and args. Not part of the signature.
+    raw: Any = None
 
     @property
     def signature(self) -> str:

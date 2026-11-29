@@ -47,33 +47,58 @@ def get(name: str) -> AgentSpec:
     return REGISTRY[name]
 
 
-def execute(spec: AgentSpec, input: Any, config: dict | None = None, *, tape: list[Step] | None = None,
-            fork_at: int | None = None, override: dict | None = None, strict: bool = False,
-            mode: str = "recorded", parent_id: str | None = None, started_at: float | None = None,
-            label: str | None = None) -> Run:
-    cfg = copy.deepcopy(config if config is not None else spec.default_config)
-    run = Run(id=new_id(), agent=spec.name, input=copy.deepcopy(input), config=cfg,
+def run_entry(name: str, entry: Callable[[Session, Any], Any], input: Any, config: dict, *,
+              checks: Callable[[Run], list[dict]] | None = None, outcome: Callable[[Run], dict] | None = None,
+              tools: dict[str, Tool] | None = None, model_factory: Callable[[str], ModelClient] | None = None,
+              world: Any = None, scripted: bool = False, tape: list[Step] | None = None, fork_at: int | None = None,
+              override: dict | None = None, strict: bool = False, mode: str = "recorded",
+              parent_id: str | None = None, started_at: float | None = None, label: str | None = None) -> Run:
+    """Run any agent entry point in a session and return the finished Run. Never raises for agent errors."""
+    run = Run(id=new_id(), agent=name, input=copy.deepcopy(input), config=copy.deepcopy(config),
               started_at=started_at if started_at is not None else time.time(), mode=mode,
               parent_id=parent_id, fork_at=fork_at, override=override, label=label)
-    session = Session(run, tools=spec.tool_map, model_factory=spec.model_factory, world=spec.make_world(),
-                      tape=tape, fork_at=fork_at, override=override, strict=strict,
-                      simulated_clock=str(cfg.get("model", "")).startswith("scripted"))
+    session = Session(run, tools=tools, model_factory=model_factory, world=world, tape=tape, fork_at=fork_at,
+                      override=override, strict=strict, simulated_clock=scripted)
     try:
-        run.output = spec.entry(session, run.input)
+        run.output = entry(session, run.input)
         run.status = "ok"
     except Divergence:
         run.status = "diverged"
     except Exception as e:  # a crashed agent is a recorded run, not a lost one
         run.status = "error"
         run.error = f"{type(e).__name__}: {e}"
+    finish(run, session, checks, outcome)
+    return run
+
+
+def finish(run: Run, session: Session, checks: Callable[[Run], list[dict]] | None,
+           outcome: Callable[[Run], dict] | None) -> None:
     run.duration_ms = round(session.now_ms(), 1)
-    if spec.checks and run.status != "diverged":
-        run.incidents = spec.checks(run)
+    if checks and run.status != "diverged":
+        try:
+            run.incidents = checks(run)
+        except Exception as e:  # a broken check shouldn't lose the run
+            run.incidents = [{"code": "check_failed", "step": 0, "severity": "high", "title": "A check crashed",
+                              "detail": f"{type(e).__name__}: {e}"}]
         if run.incidents and run.status == "ok":
             run.status = "flagged"
-    if spec.outcome:
-        run.outcome = spec.outcome(run)
-    return run
+    if outcome:
+        try:
+            run.outcome = outcome(run)
+        except Exception:
+            run.outcome = {}
+
+
+def execute(spec: AgentSpec, input: Any, config: dict | None = None, *, tape: list[Step] | None = None,
+            fork_at: int | None = None, override: dict | None = None, strict: bool = False,
+            mode: str = "recorded", parent_id: str | None = None, started_at: float | None = None,
+            label: str | None = None) -> Run:
+    cfg = config if config is not None else spec.default_config
+    return run_entry(spec.name, spec.entry, input, cfg, checks=spec.checks, outcome=spec.outcome,
+                     tools=spec.tool_map, model_factory=spec.model_factory, world=spec.make_world(),
+                     scripted=str(cfg.get("model", "")).startswith("scripted"), tape=tape, fork_at=fork_at,
+                     override=override, strict=strict, mode=mode, parent_id=parent_id, started_at=started_at,
+                     label=label)
 
 
 def record(spec: AgentSpec, input: Any, config: dict | None = None, **kw: Any) -> Run:

@@ -54,3 +54,19 @@ export const outcomeLabel: Record<string, string> = {
 
 export const outcomeValue = (k: string, v: unknown) =>
   k === "refund_total" ? `£${Number(v).toFixed(2)}` : typeof v === "boolean" ? (v ? "yes" : "no") : String(v);
+
+/** A run's input as a headline: the message if there is one, else something readable. */
+export function inputTitle(input: any): string {
+  if (input == null) return "(no input)";
+  if (typeof input === "string") return input;
+  for (const k of ["message", "question", "query", "prompt", "text", "input"]) if (typeof input[k] === "string") return input[k];
+  if (input.__call__) return JSON.stringify(input.__call__.args?.[0] ?? input.__call__);
+  return JSON.stringify(input);
+}
+
+/** Who or what the input is about, if it says. */
+export function inputWho(input: any): string | null {
+  if (!input || typeof input !== "object") return null;
+  for (const k of ["customer", "user", "email", "user_id", "account"]) if (typeof input[k] === "string") return input[k];
+  return null;
+}

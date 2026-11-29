@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { motion } from "motion/react";
 import { ArrowLeft, Download, FileCheck2, GitBranch } from "lucide-react";
 import { api, type Diff, type Run, type Step } from "../api";
-import { incidentLabel, ms, outcomeLabel, outcomeValue, shortId, stepSummary, usd } from "../format";
+import { incidentLabel, inputTitle, ms, outcomeLabel, outcomeValue, shortId, stepSummary, usd } from "../format";
 import { useWidth } from "./bits";
 import { segClass } from "./Tape";
 
@@ -69,7 +69,7 @@ export function Compare({ a, b, onOpen, onBack, onPromote }: {
                   : `The runs part ways at step ${diff.rows[fd]?.a ?? diff.rows[fd]?.b}.`}
           </h1>
           <div className="crumbs">
-            <span className="mono">{A.input.message}</span>
+            <span className="mono">{inputTitle(A.input)}</span>
           </div>
         </div>
         <div className="actions">

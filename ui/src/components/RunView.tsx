@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence } from "motion/react";
-import { CircleCheck, Download, GitBranch, GitCompare, RotateCcw, TriangleAlert } from "lucide-react";
-import { api, type Agent, type Run } from "../api";
-import { ago, incidentLabel, ms, shortId, usd } from "../format";
+import { CircleCheck, Download, GitBranch, GitCompare, LoaderCircle, RotateCcw, Server, TriangleAlert } from "lucide-react";
+import { api, isQueued, waitForJob, type Agent, type Job, type Run } from "../api";
+import { ago, incidentLabel, inputTitle, inputWho, ms, shortId, usd } from "../format";
 import { Menu, type ToastMsg } from "./bits";
 import { Inspector } from "./Inspector";
 import { ForkSheet } from "./Sheets";
@@ -13,14 +13,21 @@ const SPEEDS = [0.25, 0.5, 1, 2];
 
 interface Props {
   id: string;
-  agent?: Agent;
+  agents: Agent[];
   onOpen: (id: string) => void;
   onCompare: (a: string, b: string) => void;
   onChanged: () => void;
   toast: (m: ToastMsg) => void;
 }
 
-export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Props) {
+interface Pending {
+  what: string;
+  job: Job;
+}
+
+export function RunView({ id, agents, onOpen, onCompare, onChanged, toast }: Props) {
+  const [pending, setPending] = useState<Pending | null>(null);
+  const waiting = useRef({ cancelled: false });
   const [run, setRun] = useState<Run | null>(null);
   const [t, setT] = useState(0);
   const [sel, setSel] = useState(0);
@@ -85,15 +92,34 @@ export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Prop
     setPlaying(true);
   }, [run, playing, t]);
 
+  useEffect(() => () => void (waiting.current.cancelled = true), []);
+
+  /** Wait for a worker to finish a queued job; returns the new run, or null. */
+  const follow = useCallback(async (what: string, job: Job): Promise<Run | null> => {
+    waiting.current = { cancelled: false };
+    setPending({ what, job });
+    const done = await waitForJob(job.id, (j) => setPending({ what, job: j }), waiting.current);
+    setPending(null);
+    if (waiting.current.cancelled) return null;
+    onChanged();
+    if (done.status === "failed" || !done.result_run_id) {
+      toast({ tone: "bad", text: <>The worker couldn't run this: {done.error?.split("\n")[0]}</> });
+      return null;
+    }
+    return api.run(done.result_run_id);
+  }, [onChanged, toast]);
+
   const replay = useCallback(async (against: "recorded" | "current") => {
     if (!run) return;
     const res = await api.replay(run.id, against);
     onChanged();
-    if (against === "current") return onCompare(run.id, res.run.id);
-    toast(res.matched
+    const result = isQueued(res) ? await follow(against === "current" ? "Replay against the current prompt" : "Exact replay", res.job) : res.run;
+    if (!result) return;
+    if (against === "current") return onCompare(run.id, result.id);
+    toast(!result.divergence
       ? { tone: "good", text: <>Replayed all {run.steps.length} steps from the tape. Every call matched: this run is reproducible.</> }
-      : { tone: "bad", text: <>Diverged at step {res.run.divergence?.step}: {res.run.divergence?.reason}</> });
-  }, [run, onChanged, onCompare, toast]);
+      : { tone: "bad", text: <>Diverged at step {result.divergence.step}: {result.divergence.reason}</> });
+  }, [run, onChanged, onCompare, toast, follow]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -110,6 +136,7 @@ export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Prop
 
   if (!run) return <div className="empty-state faint">Loading run {shortId(id)}…</div>;
   const step = run.steps[sel];
+  const agent = agents.find((a) => a.name === run.agent);
   const statusTag = { ok: "good", flagged: "bad", error: "effect", diverged: "llm", running: "" }[run.status];
 
   return (
@@ -119,13 +146,18 @@ export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Prop
           <div className="crumbs">
             <span className={`tag ${statusTag}`}>{run.status}</span>
             <span className="mono">{shortId(run.id)}</span>
-            <span>{run.input.customer}</span>
+            {agent?.external && (
+              <span className={`tag ${agent.workers.length ? "good" : ""}`} title={agent.workers.join(", ") || "no worker running"}>
+                <Server size={11} /> {run.agent} · {agent.workers.length ? `${agent.workers.length} worker${agent.workers.length > 1 ? "s" : ""}` : "no worker"}
+              </span>
+            )}
+            {inputWho(run.input) && <span>{inputWho(run.input)}</span>}
             <span>{ago(run.started_at)}</span>
             <span className="mono">{run.config.model}</span>
             <span>{ms(run.duration_ms)} · {run.steps.length} steps · {usd(run.cost_usd)}</span>
             {run.label && <span className="tag">{run.label}</span>}
           </div>
-          <h1>{run.input.message}</h1>
+          <h1>{inputTitle(run.input)}</h1>
         </div>
         <div className="actions">
           <Menu label="Replay" icon={<RotateCcw />}>
@@ -158,6 +190,21 @@ export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Prop
         </div>
       </div>
 
+      {pending && (
+        <div className="banner">
+          <LoaderCircle className="spin" style={{ color: "var(--orange)" }} />
+          <span className="grow">
+            <b>{pending.what}</b>{" "}
+            {pending.job.status === "running"
+              ? <>is running on worker <span className="mono">{pending.job.worker}</span>…</>
+              : pending.job.workers?.length
+                ? <>is queued for {run.agent}'s worker…</>
+                : <>is waiting for a worker. {run.agent} runs in its own app, so start a worker next to its code:{" "}
+                    <code className="mono" style={{ color: "var(--text)" }}>agentflight worker &lt;your app module&gt;</code></>}
+          </span>
+          <button className="btn ghost" onClick={() => { waiting.current.cancelled = true; setPending(null); }}>Stop waiting</button>
+        </div>
+      )}
       {run.parent && (
         <div className="banner fork">
           <GitBranch />
@@ -210,7 +257,12 @@ export function RunView({ id, agent, onOpen, onCompare, onChanged, toast }: Prop
       <AnimatePresence>
         {forking && step && (
           <ForkSheet run={run} step={step} agent={agent} onClose={() => setForking(false)}
-            onDone={(f) => { setForking(false); onChanged(); onCompare(run.id, f.id); }} />
+            onDone={(f) => { setForking(false); onChanged(); onCompare(run.id, f.id); }}
+            onQueued={async (job) => {
+              setForking(false);
+              const f = await follow(`Fork at step ${step.index}`, job);
+              if (f) onCompare(run.id, f.id);
+            }} />
         )}
       </AnimatePresence>
     </div>
