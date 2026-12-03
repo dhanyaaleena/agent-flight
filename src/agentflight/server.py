@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -230,11 +230,21 @@ def create_app(store: Store | None = None, api_key: str | None = None) -> FastAP
         store.save(result)
         return store.complete(job_id, result_run_id=result.id)
 
-    # ---- an OpenAI-compatible stand-in model, for the example app ---------------------------
+    # ---- stand-in models (OpenAI- and Anthropic-shaped), for the example apps ---------------------------
 
     @app.post("/mock/v1/chat/completions")
-    def mock_completions(body: dict) -> dict:
-        return mockllm.complete(body)
+    def mock_completions(body: dict):
+        out = mockllm.complete(body)
+        if body.get("stream"):
+            return StreamingResponse(mockllm.openai_sse(body, out), media_type="text/event-stream")
+        return out
+
+    @app.post("/mock/anthropic/v1/messages")
+    def mock_messages(body: dict):
+        out = mockllm.complete_anthropic(body)
+        if body.get("stream"):
+            return StreamingResponse(mockllm.anthropic_sse(out), media_type="text/event-stream")
+        return out
 
     if UI_DIST.exists():
         app.mount("/assets", StaticFiles(directory=UI_DIST / "assets"), name="assets")

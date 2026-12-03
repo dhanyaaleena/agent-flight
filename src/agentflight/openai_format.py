@@ -105,3 +105,78 @@ def patch_kwargs(kwargs: dict, config: dict) -> dict:
             msgs.insert(0, {"role": "system", "content": prompt})
         out["messages"] = msgs
     return out
+
+
+def usage(completion: dict) -> tuple[int, int] | None:
+    u = completion.get("usage")
+    if not u:
+        return None
+    return int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+
+
+# ---- streaming ------------------------------------------------------------------------------
+
+def assemble(chunks: list[dict]) -> dict:
+    """The ChatCompletion a stream of ChatCompletionChunks adds up to (first choice only)."""
+    head = chunks[0] if chunks else {}
+    content: list[str] = []
+    calls: dict[int, dict] = {}
+    finish, use = None, None
+    for ch in chunks:
+        use = ch.get("usage") or use
+        for choice in ch.get("choices") or []:
+            if choice.get("index", 0) != 0:
+                continue
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                c = calls.setdefault(tc.get("index", 0), {"id": None, "type": "function",
+                                                          "function": {"name": "", "arguments": ""}})
+                c["id"] = tc.get("id") or c["id"]
+                fn = tc.get("function") or {}
+                c["function"]["name"] += fn.get("name") or ""
+                c["function"]["arguments"] += fn.get("arguments") or ""
+            finish = choice.get("finish_reason") or finish
+    msg: dict[str, Any] = {"role": "assistant", "content": "".join(content) if content else None}
+    if calls:
+        msg["tool_calls"] = [calls[k] for k in sorted(calls)]
+    out = {"id": head.get("id", "chatcmpl-agentflight"), "object": "chat.completion",
+           "created": head.get("created", int(time.time())), "model": head.get("model", ""),
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish or ("tool_calls" if calls else "stop")}]}
+    if use:
+        out["usage"] = use
+    return out
+
+
+def split(completion: dict, *, words: bool = False, include_usage: bool = True) -> list[dict]:
+    """ChatCompletionChunks that add up to `completion`. A replayed stream yields these.
+
+    words=True splits the text into word-sized pieces, as a model streaming tokens would.
+    """
+    base = {"id": completion.get("id", "chatcmpl-agentflight"), "object": "chat.completion.chunk",
+            "created": completion.get("created", int(time.time())), "model": completion.get("model", "")}
+    choice = (completion.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+
+    def chunk(delta: dict, finish: str | None = None) -> dict:
+        return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+    text = msg.get("content")
+    pieces = _pieces(text, words) if isinstance(text, str) and text else []
+    out = [chunk({"role": "assistant", "content": pieces[0] if pieces else ("" if text is not None else None)})]
+    out += [chunk({"content": p}) for p in pieces[1:]]
+    if msg.get("tool_calls"):
+        out.append(chunk({"tool_calls": [{"index": n, "id": c.get("id"), "type": "function",
+                                          "function": c.get("function")} for n, c in enumerate(msg["tool_calls"])]}))
+    out.append(chunk({}, choice.get("finish_reason") or "stop"))
+    if include_usage and completion.get("usage"):
+        out.append({**base, "choices": [], "usage": completion["usage"]})
+    return out
+
+
+def _pieces(text: str, words: bool) -> list[str]:
+    if not words:
+        return [text]
+    import re
+    return re.findall(r"\S+\s*|\s+", text) or [text]

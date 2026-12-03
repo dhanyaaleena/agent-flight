@@ -1,4 +1,4 @@
-"""agentflight serve | seed | worker <app> | replay <tape.json>"""
+"""agentflight serve | seed | worker <app>... | replay <tape.json>"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("tape")
     r.add_argument("--app", help="module or .py file defining the agent (for SDK agents)")
     w = sub.add_parser("worker", help="replay and fork runs for the agents an app defines")
-    w.add_argument("app", help="module or .py file that defines @agentflight.agent functions")
+    w.add_argument("app", nargs="+", help="modules or .py files that define @agentflight.agent functions")
     w.add_argument("--url", help="Agent Flight server (default: $AGENTFLIGHT_URL or http://127.0.0.1:7400)")
     w.add_argument("--name", help="worker name shown in Agent Flight")
     w.add_argument("--once", action="store_true", help="handle queued jobs, then exit")
@@ -36,9 +36,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "worker":
         from . import sdk
         from .worker import Worker, load_target
-        load_target(args.app)
+        for target in args.app:
+            load_target(target)
         if not sdk.AGENTS:
-            print(f"{args.app} defines no @agentflight.agent functions", file=sys.stderr)
+            print(f"{' '.join(args.app)} define no @agentflight.agent functions", file=sys.stderr)
             return 2
         worker = Worker(args.url, name=args.name)
         if args.once:

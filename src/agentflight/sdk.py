@@ -2,7 +2,7 @@
 
     import agentflight
 
-    client = agentflight.wrap(OpenAI())          # model calls are recorded
+    client = agentflight.wrap(OpenAI())          # or Anthropic(), AsyncOpenAI(), AsyncAnthropic()
 
     @agentflight.tool                             # tool calls are recorded
     def get_order(order_id: str) -> dict: ...
@@ -17,12 +17,15 @@ Outside a run, wrapped clients and tools behave exactly as before. Inside one, e
 is recorded; when a worker replays or forks the run, the same calls are answered from the
 tape. See worker.py.
 
-Limits: sync code only, OpenAI-compatible chat completions without streaming, and tools
-should take and return JSON data (other values are recorded as strings).
+Works with the OpenAI SDK (and OpenAI-compatible clients) and the Anthropic SDK, sync or
+async, streaming or not. Tools and agents may be `async def`.
+
+Limits: tools should take and return JSON data (other values are recorded as strings).
 """
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import contextvars
 import copy
@@ -43,6 +46,9 @@ import httpx
 from . import llm
 from .agents import finish, run_entry
 from .model import Run, new_id
+from . import anthropic_format as an
+from . import openai_format as oa
+from .model import Step
 from .openai_format import canonical_message, canonical_request, completion_from_message, patch_kwargs, to_plain
 from .session import Session, _jsonable
 
@@ -175,6 +181,8 @@ def run(agent: str, input: Any = None, *, config: dict | None = None, label: str
         raise
     finally:
         _current.reset(token)
+        for stream in list(session.open_streams):  # streams the app stopped reading
+            stream._finish(complete=False)
         spec = AGENTS.get(agent)
         finish(r, session, spec.checks if spec else None, spec.outcome if spec else None)
         try:
@@ -189,8 +197,22 @@ def _call_input(args: tuple, kwargs: dict) -> Any:
 
 def _invoke(fn: Callable[..., Any], input: Any) -> Any:
     if isinstance(input, dict) and "__call__" in input:
-        return fn(*input["__call__"].get("args", []), **input["__call__"].get("kwargs", {}))
-    return fn(input)
+        out = fn(*input["__call__"].get("args", []), **input["__call__"].get("kwargs", {}))
+    else:
+        out = fn(input)
+    return _run_coro(out) if inspect.isawaitable(out) else out
+
+
+_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _run_coro(coro: Any) -> Any:
+    """Run an async agent for a worker. One loop for the process, so async clients whose
+    connection pools outlive a job keep working on the next one."""
+    global _loop
+    if _loop is None or _loop.is_closed():
+        _loop = asyncio.new_event_loop()
+    return _loop.run_until_complete(coro)
 
 
 def agent(name: str | Callable | None = None, *, checks: Callable[[Run], list[dict]] | None = None,
@@ -204,13 +226,22 @@ def agent(name: str | Callable | None = None, *, checks: Callable[[Run], list[di
         nm = name if isinstance(name, str) else fn.__name__
         spec = AGENTS[nm] = SdkAgent(nm, fn, checks, outcome)
 
-        @functools.wraps(fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if _current.get() is not None:
-                return fn(*args, **kwargs)
-            with run(nm, _call_input(args, kwargs)) as h:
-                h.output = fn(*args, **kwargs)
-            return h.output
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                if _current.get() is not None:
+                    return await fn(*args, **kwargs)
+                with run(nm, _call_input(args, kwargs)) as h:
+                    h.output = await fn(*args, **kwargs)
+                return h.output
+        else:
+            @functools.wraps(fn)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                if _current.get() is not None:
+                    return fn(*args, **kwargs)
+                with run(nm, _call_input(args, kwargs)) as h:
+                    h.output = fn(*args, **kwargs)
+                return h.output
 
         wrapper.__agentflight__ = spec  # type: ignore[attr-defined]
         return wrapper
@@ -224,23 +255,39 @@ def tool(fn: Callable | None = None, *, name: str | None = None, side_effect: bo
 
     side_effect=True: in replays and forks it is not run for real. With sandbox=True the
     function itself runs (use when it's safe, e.g. it only writes to a test double); with
-    sandbox=other_fn that runs instead; otherwise the call is stubbed.
+    sandbox=other_fn that runs instead (it may be async for an async tool); otherwise the
+    call is stubbed. Works on `def` and `async def` functions.
     """
     def deco(f: Callable[..., Any]) -> Callable[..., Any]:
         tool_name = name or f.__name__
         sig = inspect.signature(f)
 
-        @functools.wraps(f)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            session = _current.get()
-            if session is None:
-                return f(*args, **kwargs)
+        def prepare(args: tuple, kwargs: dict) -> tuple[dict, Any]:
             bound = sig.bind(*args, **kwargs)
             bound.apply_defaults()
-            session.begin_step()
             sb = (lambda: sandbox(*args, **kwargs)) if callable(sandbox) else sandbox
-            return session.call("tool", tool_name, {"args": dict(bound.arguments)}, lambda: f(*args, **kwargs),
-                                side_effect=side_effect, sandbox=sb)
+            return {"args": dict(bound.arguments)}, sb
+
+        if inspect.iscoroutinefunction(f):
+            @functools.wraps(f)
+            async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                session = _current.get()
+                if session is None:
+                    return await f(*args, **kwargs)
+                request, sb = prepare(args, kwargs)
+                session.begin_step()
+                return await session.acall("tool", tool_name, request, lambda: f(*args, **kwargs),
+                                           side_effect=side_effect, sandbox=sb)
+        else:
+            @functools.wraps(f)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                session = _current.get()
+                if session is None:
+                    return f(*args, **kwargs)
+                request, sb = prepare(args, kwargs)
+                session.begin_step()
+                return session.call("tool", tool_name, request, lambda: f(*args, **kwargs),
+                                    side_effect=side_effect, sandbox=sb)
 
         wrapper.__agentflight_tool__ = {"name": tool_name, "side_effect": side_effect}  # type: ignore[attr-defined]
         return wrapper
@@ -260,91 +307,324 @@ def _load_type(path: str) -> Any:
     return getattr(importlib.import_module(mod), name)
 
 
-def _completion_object(data: dict, type_path: str | None) -> Any:
-    for path in filter(None, [type_path, "openai.types.chat.ChatCompletion"]):
+def _rebuild(data: Any, *type_paths: str | None) -> Any:
+    """SDK objects from recorded JSON: the type the app got originally, so replays hand it the same thing."""
+    for path in filter(None, type_paths):
         try:
-            return _load_type(path).model_validate(data)
+            cls = _load_type(path)
+            if hasattr(cls, "model_validate"):
+                return cls.model_validate(data)
+            from pydantic import TypeAdapter  # unions, e.g. Anthropic's stream events
+            return TypeAdapter(cls).validate_python(data)
         except Exception:
             continue
     return data
 
 
-_warned_stream = False
+@dataclass(frozen=True)
+class _Provider:
+    """How one model API maps to the canonical step shape."""
+    name: str
+    request: Callable[[dict], dict]               # create() kwargs -> canonical request
+    message: Callable[[dict], dict]               # response -> canonical message
+    usage: Callable[[dict], tuple[int, int] | None]
+    from_message: Callable[..., dict]             # canonical message -> response payload
+    patch: Callable[[dict, dict], dict]           # apply a forked config to create() kwargs
+    assemble: Callable[[list[dict]], dict]        # stream chunks -> response payload
+    split: Callable[[dict], list[dict]]           # response payload -> stream chunks
+    response_type: str
+    chunk_type: str
 
 
-def _recorded_create(create: Callable[..., Any], kwargs: dict) -> Any:
-    global _warned_stream
+OPENAI = _Provider("openai", canonical_request, canonical_message, oa.usage, completion_from_message, patch_kwargs,
+                   oa.assemble, oa.split, "openai.types.chat.ChatCompletion", "openai.types.chat.ChatCompletionChunk")
+ANTHROPIC = _Provider("anthropic", an.canonical_request, an.canonical_message, an.usage, an.message_from_canonical,
+                      an.patch_kwargs, an.assemble, an.split, "anthropic.types.Message",
+                      "anthropic.types.RawMessageStreamEvent")
+
+
+class _Call:
+    """One model call inside a run: its canonical request, and how to record or rebuild its response."""
+
+    def __init__(self, provider: _Provider, session: Session, kwargs: dict):
+        session.begin_step()
+        if session.config_forked:
+            kwargs = provider.patch(kwargs, session.config)
+        self.p, self.session, self.kwargs = provider, session, kwargs
+        self.request = provider.request(kwargs)
+        self.stream = bool(kwargs.get("stream"))
+        self.model = self.request["model"] or "model"
+        if not session.run.config:  # the first call tells us the agent's model and prompt
+            session.run.config = {"model": self.request["model"], "system_prompt": self.request["system"]}
+            session.config = copy.deepcopy(session.run.config)
+
+    def open(self) -> tuple[Step, bool]:
+        return self.session.open_call("llm", self.model, self.request)
+
+    def out(self, data: dict, raw: dict) -> dict:
+        message = self.p.message(data)
+        tin, tout = self.p.usage(data) or (llm.estimate_tokens(self.request["messages"]), llm.estimate_tokens(message))
+        return {"message": message, "usage": {"input": tin, "output": tout},
+                "cost_usd": llm.price(self.request["model"], tin, tout), "raw": raw}
+
+    def out_response(self, resp: Any) -> dict:
+        data = to_plain(resp)
+        return self.out(data, {"type": _type_path(resp), "data": data})
+
+    def out_stream(self, chunks: list[dict], complete: bool) -> dict:
+        data = self.p.assemble(chunks)
+        raw: dict[str, Any] = {"type": self.p.response_type, "data": data, "stream": True}
+        if not complete:
+            raw["incomplete"] = True  # the app stopped reading before the stream ended
+        return self.out(data, raw)
+
+    def payload(self, step: Step) -> tuple[dict, str | None]:
+        """The response a tape step stands for, as the provider's JSON."""
+        raw = step.raw if isinstance(step.raw, dict) else {}
+        if "data" in raw and step.source == "tape":
+            return raw["data"], raw.get("type")
+        return self.p.from_message(step.response, self.request["model"] or "", step.tokens_in, step.tokens_out), None
+
+    def from_tape(self, step: Step) -> Any:
+        data, type_path = self.payload(step)
+        return _rebuild(data, type_path, self.p.response_type)
+
+    def tape_chunks(self, step: Step) -> list[Any]:
+        data, _ = self.payload(step)
+        return [_rebuild(c, self.p.chunk_type) for c in self.p.split(data)]
+
+
+class _Recording:
+    """Records a live stream as the app reads it, without holding it up. The step is finished
+    when the stream ends, fails, or is closed; if the app never finishes reading, at the end of the run."""
+
+    def __init__(self, inner: Any, call: _Call, step: Step, started: float):
+        self._inner, self._call, self._step, self._started = inner, call, step, started
+        self._chunks: list[dict] = []
+        self._done = False
+        call.session.open_streams.add(self)
+
+    def _take(self, chunk: Any) -> Any:
+        self._chunks.append(to_plain(chunk))
+        return chunk
+
+    def _finish(self, error: BaseException | None = None, complete: bool = True) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._call.session.open_streams.discard(self)
+        out = None if error else self._call.out_stream(self._chunks, complete)
+        try:
+            self._call.session.close_call(self._step, out, error, self._started)
+        except BaseException:
+            pass  # the caller re-raises the original error
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class _LiveStream(_Recording):
+    def __iter__(self) -> "_LiveStream":
+        return self
+
+    def __next__(self) -> Any:
+        if not hasattr(self, "_it"):
+            self._it = iter(self._inner)
+        try:
+            return self._take(next(self._it))
+        except StopIteration:
+            self._finish()
+            raise
+        except Exception as e:
+            self._finish(e)
+            raise
+
+    def close(self) -> None:
+        self._finish(complete=False)
+        self._inner.close()
+
+    def __enter__(self) -> "_LiveStream":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+
+class _AsyncLiveStream(_Recording):
+    def __aiter__(self) -> "_AsyncLiveStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        if not hasattr(self, "_it"):
+            self._it = self._inner.__aiter__()
+        try:
+            return self._take(await self._it.__anext__())
+        except StopAsyncIteration:
+            self._finish()
+            raise
+        except Exception as e:
+            self._finish(e)
+            raise
+
+    async def close(self) -> None:
+        self._finish(complete=False)
+        await self._inner.close()
+
+    async def __aenter__(self) -> "_AsyncLiveStream":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+
+class _TapeStream:
+    """A recorded stream, played back: the same content and tool calls, in fewer, larger chunks."""
+
+    response = None
+
+    def __init__(self, chunks: list[Any]):
+        self._chunks = iter(chunks)
+
+    def __iter__(self) -> "_TapeStream":
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._chunks)
+
+    def __aiter__(self) -> "_TapeStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            raise StopAsyncIteration
+
+    def close(self) -> Any:
+        if _in_async_context():
+            return _noop()
+        return None
+
+    def __enter__(self) -> "_TapeStream":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        pass
+
+    async def __aenter__(self) -> "_TapeStream":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        pass
+
+
+async def _noop() -> None:
+    return None
+
+
+def _in_async_context() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _create(provider: _Provider, create: Callable[..., Any], kwargs: dict) -> Any:
     session = _current.get()
     if session is None:
         return create(**kwargs)
-    if kwargs.get("stream"):
-        if not _warned_stream:
-            log.warning("agentflight: streaming calls aren't recorded yet")
-            _warned_stream = True
-        return create(**kwargs)
-
-    session.begin_step()
-    if session.config_forked:
-        kwargs = patch_kwargs(kwargs, session.config)
-    request = canonical_request(kwargs)
-    if not session.run.config:  # the first call tells us the agent's model and prompt
-        session.run.config = {"model": request["model"], "system_prompt": request["system"]}
-        session.config = copy.deepcopy(session.run.config)
-    holder: dict[str, Any] = {}
-
-    def live() -> dict:
-        resp = create(**kwargs)
-        holder["resp"] = resp
-        data = to_plain(resp)
-        usage = data.get("usage") or {}
-        tin, tout = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
-        return {"message": canonical_message(data), "usage": {"input": tin, "output": tout},
-                "cost_usd": llm.price(request["model"], tin, tout), "raw": {"type": _type_path(resp), "data": data}}
-
-    session.call("llm", request["model"] or "model", request, live)
-    step = session.run.steps[-1]
-    if "resp" in holder and step.source == "live":
-        return holder["resp"]
-    if isinstance(step.raw, dict) and "data" in step.raw:
-        return _completion_object(step.raw["data"], step.raw.get("type"))
-    return _completion_object(completion_from_message(step.response, request["model"]), None)
+    call = _Call(provider, session, kwargs)
+    step, live = call.open()
+    if not live:
+        return _TapeStream(call.tape_chunks(step)) if call.stream else call.from_tape(step)
+    started = time.perf_counter()
+    try:
+        resp = create(**call.kwargs)
+    except Exception as e:
+        session.close_call(step, None, e, started)  # records the failure, then raises it
+        raise
+    if call.stream:
+        return _LiveStream(resp, call, step, started)
+    session.close_call(step, call.out_response(resp), None, started)
+    return resp
 
 
-class _Completions:
-    def __init__(self, inner: Any):
+async def _acreate(provider: _Provider, create: Callable[..., Any], kwargs: dict) -> Any:
+    session = _current.get()
+    if session is None:
+        return await create(**kwargs)
+    call = _Call(provider, session, kwargs)
+    step, live = call.open()
+    if not live:
+        return _TapeStream(call.tape_chunks(step)) if call.stream else call.from_tape(step)
+    started = time.perf_counter()
+    try:
+        resp = await create(**call.kwargs)
+    except Exception as e:
+        session.close_call(step, None, e, started)
+        raise
+    if call.stream:
+        return _AsyncLiveStream(resp, call, step, started)
+    session.close_call(step, call.out_response(resp), None, started)
+    return resp
+
+
+class _Proxy:
+    """Stands in for an SDK object, overriding some attributes and passing the rest through."""
+
+    def __init__(self, inner: Any, **overrides: Any):
         self._inner = inner
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
+class _Create(_Proxy):
+    def __init__(self, inner: Any, provider: _Provider, is_async: bool):
+        super().__init__(inner)
+        self._provider, self._async = provider, is_async
 
     def create(self, **kwargs: Any) -> Any:
-        return _recorded_create(self._inner.create, kwargs)
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._inner, item)
-
-
-class _Chat:
-    def __init__(self, inner: Any):
-        self._inner = inner
-        self.completions = _Completions(inner.completions)
-
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._inner, item)
+        if self._async:
+            return _acreate(self._provider, self._inner.create, kwargs)
+        return _create(self._provider, self._inner.create, kwargs)
 
 
-class _Client:
-    def __init__(self, inner: Any):
-        self._inner = inner
-        self.chat = _Chat(inner.chat)
+class _AnthropicMessages(_Create):
+    def stream(self, **kwargs: Any) -> Any:
+        """`client.messages.stream(...)`: the SDK's stream helper, fed by a recorded create(stream=True)."""
+        if kwargs.get("output_format") is not None:
+            log.warning("agentflight: messages.stream(output_format=...) isn't recorded yet")
+            return self._inner.stream(**kwargs)
+        from anthropic import NOT_GIVEN
+        from anthropic.lib.streaming import AsyncMessageStreamManager, MessageStreamManager
+        kwargs.pop("output_format", None)
+        if self._async:
+            return AsyncMessageStreamManager(self.create(**kwargs, stream=True), output_format=NOT_GIVEN)
+        return MessageStreamManager(lambda: self.create(**kwargs, stream=True), output_format=NOT_GIVEN)
 
-    def __getattr__(self, item: str) -> Any:
-        return getattr(self._inner, item)
+
+def _is_async(resource: Any) -> bool:
+    return type(resource).__name__.startswith("Async") or inspect.iscoroutinefunction(getattr(resource, "create", None))
 
 
 def wrap(client: Any) -> Any:
-    """Record `client.chat.completions.create(...)` calls. Works with the OpenAI SDK and any
-    OpenAI-compatible client (Ollama, vLLM, Groq, Together, OpenRouter...)."""
+    """Record a model client's calls. Supports, sync or async, streaming or not:
+
+    - OpenAI SDK and OpenAI-compatible clients (Ollama, vLLM, Groq, Together, OpenRouter):
+      `client.chat.completions.create(...)`
+    - Anthropic SDK: `client.messages.create(...)` and `client.messages.stream(...)`
+    """
     if hasattr(client, "chat") and hasattr(client.chat, "completions"):
-        return _Client(client)
-    raise TypeError("agentflight.wrap() supports OpenAI-style clients (client.chat.completions.create)")
+        comp = client.chat.completions
+        return _Proxy(client, chat=_Proxy(client.chat, completions=_Create(comp, OPENAI, _is_async(comp))))
+    if hasattr(client, "messages") and hasattr(client.messages, "create"):
+        msgs = client.messages
+        return _Proxy(client, messages=_AnthropicMessages(msgs, ANTHROPIC, _is_async(msgs)))
+    raise TypeError("agentflight.wrap() supports OpenAI-style clients (client.chat.completions) "
+                    "and Anthropic clients (client.messages)")
 
 
 # ---- replaying recorded runs (used by the worker) --------------------------------------------

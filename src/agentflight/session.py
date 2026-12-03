@@ -21,6 +21,7 @@ from __future__ import annotations
 import builtins
 import copy
 import importlib
+import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
@@ -122,6 +123,7 @@ class Session:
         self._t0 = time.perf_counter()
         self._sim_ms = 0.0
         self._models: dict[str, ModelClient] = {}
+        self.open_streams: set = set()  # streams the SDK is still recording
 
     # ---- what agents written for Agent Flight call ------------------------------------
 
@@ -173,6 +175,43 @@ class Session:
         Errors: tools wrapped as ToolError if `wrap_errors`, else re-raised as they were
         (on replay, rebuilt with the same type and args).
         """
+        step, is_live = self.open_call(kind, name, request, side_effect=side_effect, wrap_errors=wrap_errors)
+        if not is_live:
+            return copy.deepcopy(step.response)
+        fn = self._target(step, live, sandbox)
+        started = time.perf_counter()
+        try:
+            out, error = fn(), None
+        except Exception as e:  # the failure is part of the record
+            out, error = None, e
+        return self.close_call(step, out, error, started, wrap_errors=wrap_errors)
+
+    async def acall(self, kind: str, name: str, request: dict, live: Callable[[], Any], *, side_effect: bool = False,
+                    sandbox: SandboxSpec = None, wrap_errors: bool = False) -> Any:
+        """`call` for async code: `live()` (and a sandbox) may return an awaitable."""
+        step, is_live = self.open_call(kind, name, request, side_effect=side_effect, wrap_errors=wrap_errors)
+        if not is_live:
+            return copy.deepcopy(step.response)
+        fn = self._target(step, live, sandbox)
+        started = time.perf_counter()
+        try:
+            out = fn()
+            if inspect.isawaitable(out):
+                out = await out
+            error = None
+        except Exception as e:
+            out, error = None, e
+        return self.close_call(step, out, error, started, wrap_errors=wrap_errors)
+
+    def open_call(self, kind: str, name: str, request: dict, *, side_effect: bool = False,
+                  wrap_errors: bool = False) -> tuple[Step, bool]:
+        """Start a step. Returns (step, live).
+
+        Not live: the step was answered from the tape (or by a fork's override) and is
+        complete; a recorded error is raised here. Live: the step holds its place on the
+        tape now, so concurrent calls keep the order they started in, and the caller
+        makes the call and finishes the step with `close_call`.
+        """
         i = self.next_index
         step = Step(index=i, kind=kind, name=name, request=_jsonable(request), started_ms=self.now_ms(),
                     side_effect=side_effect)
@@ -192,7 +231,7 @@ class Session:
                 step.source = "override"
                 self.run.steps.append(step)
                 self.live = True
-                return copy.deepcopy(step.response)
+                return step, False
             else:
                 step.response = copy.deepcopy(rec.response)
                 step.error, step.raw = rec.error, copy.deepcopy(rec.raw)
@@ -205,9 +244,41 @@ class Session:
                     if kind == "tool" and wrap_errors:
                         raise ToolError(rec.error)
                     raise rebuild_exception(rec)
-                return copy.deepcopy(rec.response)
+                return step, False
 
-        return self._live(step, live, sandbox, wrap_errors)
+        self.run.steps.append(step)
+        return step, True
+
+    def close_call(self, step: Step, out: Any, error: BaseException | None, started: float, *,
+                   wrap_errors: bool = False) -> Any:
+        """Finish a live step with what the call returned (or raised). Raises the error, if any."""
+        hint: float | None = None
+        if error is not None:
+            step.error = f"{type(error).__name__}: {error}"
+            step.raw = exception_record(error)
+        elif step.kind == "llm":
+            step.response = _jsonable(out["message"])
+            usage = out.get("usage") or {}
+            step.tokens_in, step.tokens_out = int(usage.get("input") or 0), int(usage.get("output") or 0)
+            step.cost_usd = round(float(out.get("cost_usd") or 0.0), 6)
+            step.raw = out.get("raw")
+            hint = out.get("latency_ms")
+        else:
+            step.response = _jsonable(out)
+        elapsed = (time.perf_counter() - started) * 1000
+        if self.scripted and hint is not None:
+            latency = float(hint)
+        elif self.scripted and step.kind == "tool":
+            latency = _sim_latency(step.kind, step.name, step.request)
+        else:
+            latency = elapsed
+        step.latency_ms = round(latency, 1)
+        self._advance(step.latency_ms)
+        if error is not None:
+            if step.kind == "tool" and wrap_errors:
+                raise ToolError(step.error)
+            raise error
+        return copy.deepcopy(step.response) if step.kind == "llm" else out
 
     # ---- internals --------------------------------------------------------------------
 
@@ -218,50 +289,19 @@ class Session:
             self._models[name] = self.model_factory(name)
         return self._models[name]
 
-    def _live(self, step: Step, live: Callable[[], Any], sandbox: SandboxSpec, wrap_errors: bool) -> Any:
-        sandboxed = self.run.mode != "recorded"
-        started = time.perf_counter()
-        hint: float | None = None
-        error: BaseException | None = None
-        try:
-            if step.kind == "llm":
-                out = live()
-                step.response = _jsonable(out["message"])
-                usage = out.get("usage") or {}
-                step.tokens_in, step.tokens_out = int(usage.get("input") or 0), int(usage.get("output") or 0)
-                step.cost_usd = round(float(out.get("cost_usd") or 0.0), 6)
-                step.raw = out.get("raw")
-                hint = out.get("latency_ms")
-            else:
-                fn: Callable[[], Any] | None = live
-                if step.side_effect and sandboxed:
-                    if sandbox is True:
-                        step.source = "sandbox"
-                    elif callable(sandbox):
-                        fn, step.source = sandbox, "sandbox"
-                    else:
-                        fn, step.source = None, "stub"
-                result = fn() if fn else {"stubbed": True, "note": "side-effect tool not run outside record mode"}
-                step.response = _jsonable(result)
-        except Exception as e:  # the failure is part of the record
-            error = e
-            step.error = f"{type(e).__name__}: {e}"
-            step.raw = exception_record(e)
-        elapsed = (time.perf_counter() - started) * 1000
-        if self.scripted and hint is not None:
-            latency = float(hint)
-        elif self.scripted and step.kind == "tool":
-            latency = _sim_latency(step.kind, step.name, step.request)
-        else:
-            latency = elapsed
-        step.latency_ms = round(latency, 1)
-        self._advance(step.latency_ms)
-        self.run.steps.append(step)
-        if error is not None:
-            if step.kind == "tool" and wrap_errors:
-                raise ToolError(step.error)
-            raise error
-        return copy.deepcopy(step.response) if step.kind == "llm" else result
+    def _target(self, step: Step, live: Callable[[], Any], sandbox: SandboxSpec) -> Callable[[], Any]:
+        """What actually runs for a live step: side-effect tools run their sandbox, or a stub,
+        outside record mode."""
+        if step.kind != "tool" or not step.side_effect or self.run.mode == "recorded":
+            return live
+        if sandbox is True:
+            step.source = "sandbox"
+            return live
+        if callable(sandbox):
+            step.source = "sandbox"
+            return sandbox
+        step.source = "stub"
+        return lambda: {"stubbed": True, "note": "side-effect tool not run outside record mode"}
 
     def _advance(self, ms: float) -> None:
         self._sim_ms += ms

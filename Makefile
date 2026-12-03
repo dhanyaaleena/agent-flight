@@ -1,4 +1,4 @@
-.PHONY: install seed serve dev ui test example worker
+.PHONY: install seed serve dev ui test example example-anthropic worker
 
 install:
 	python3 -m venv .venv && .venv/bin/pip install -q -e '.[dev]'
@@ -18,12 +18,15 @@ serve: ui
 dev:
 	.venv/bin/agentflight serve --reload & cd ui && npm run dev
 
-# The example app: a normal OpenAI-SDK agent connected with the SDK. Needs `make serve` running.
-example:
+# The example apps: ordinary agents connected with the SDK. Need `make serve` running.
+example:            # OpenAI SDK, sync
 	.venv/bin/python examples/pinecrest_app/traffic.py
 
+example-anthropic:  # Anthropic SDK, async, streaming
+	.venv/bin/python examples/pinecrest_app/traffic.py --anthropic
+
 worker:
-	.venv/bin/agentflight worker examples/pinecrest_app/app.py
+	.venv/bin/agentflight worker examples/pinecrest_app/app.py examples/pinecrest_app/app_anthropic.py
 
 test:
 	.venv/bin/pytest -q

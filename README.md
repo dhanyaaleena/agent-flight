@@ -32,11 +32,12 @@ make serve     # builds the UI, then serves everything on http://127.0.0.1:7400
 
 For UI work, `make dev` runs the API with reload and the Vite dev server on http://localhost:5174.
 
-To see a connected app, with the server running:
+To see connected apps, with the server running:
 
 ```bash
-make example   # sends 8 tickets through examples/pinecrest_app, an ordinary OpenAI-SDK agent
-make worker    # a worker for that app; now Replay and Fork work on its runs
+make example             # 8 tickets through an ordinary OpenAI-SDK agent (examples/pinecrest_app/app.py)
+make example-anthropic   # the same agent on the Anthropic SDK: async, streaming (app_anthropic.py)
+make worker              # a worker for both apps; now Replay and Fork work on their runs
 ```
 
 ## The demo
@@ -77,7 +78,7 @@ export AGENTFLIGHT_URL=http://127.0.0.1:7400
 import agentflight
 from openai import OpenAI
 
-client = agentflight.wrap(OpenAI())        # every chat.completions.create() is recorded
+client = agentflight.wrap(OpenAI())        # or AsyncOpenAI(), Anthropic(), AsyncAnthropic()
 
 @agentflight.tool                           # calls are recorded as tool steps
 def get_order(order_id: str) -> dict: ...
@@ -92,18 +93,25 @@ def answer(ticket: dict) -> str: ...
 Then run a worker wherever that code can run (your laptop, a container next to the app, CI):
 
 ```bash
-agentflight worker myapp.support         # a module, or path/to/app.py
+agentflight worker myapp.support         # modules or path/to/app.py, as many as you like
 ```
 
 What each piece does:
 
-- **`wrap(client)`** records model calls from the OpenAI SDK or any OpenAI-compatible client (Ollama,
-  vLLM, Groq, Together, OpenRouter). Requests and responses are stored in a common shape, and the
-  original response object is kept so a replay hands your code back the same type.
-- **`@tool`** records a function's arguments and result, or the exception it raised (replays raise the
+- **`wrap(client)`** records model calls, sync or async, streaming or not:
+  - the OpenAI SDK and OpenAI-compatible clients (Ollama, vLLM, Groq, Together, OpenRouter):
+    `chat.completions.create()`;
+  - the Anthropic SDK: `messages.create()` and `messages.stream()`.
+
+  Requests and responses are stored in one common shape, so runs from either SDK look the same in
+  the UI and the diff. A replay hands your code back the same response type it got originally.
+- **Streams** pass straight through to your app as it reads them; the step is recorded when the
+  stream ends (or is closed, or the run ends). A replayed stream yields the same content and tool
+  calls, in fewer, larger chunks.
+- **`@tool`** works on `def` and `async def` functions. It records a function's arguments and result, or the exception it raised (replays raise the
   same type with the same arguments). `side_effect=True` tools run their `sandbox` in replays and forks,
   or are stubbed if there is none.
-- **`@agent`** makes each call one run and sends it to Agent Flight in the background; your app never
+- **`@agent`** (also on `async def`) makes each call one run and sends it to Agent Flight in the background; your app never
   waits on it. `checks(run)` flags incidents, `outcome(run)` says what the run did.
 - **`agentflight.init(redact=fn)`** runs on every run before it leaves the process. Strip personal data
   there. `AGENTFLIGHT_DISABLED=1` turns recording off.
@@ -115,7 +123,9 @@ the worker swaps the system message and model in your app's own calls from the f
 `AGENTFLIGHT_API_KEY` on the server and the clients to require a key for uploads and workers.
 
 [`examples/pinecrest_app/app.py`](examples/pinecrest_app/app.py) is the demo agent rewritten as an
-ordinary app. The lines that connect it are marked `# agentflight`.
+ordinary OpenAI-SDK app, and [`app_anthropic.py`](examples/pinecrest_app/app_anthropic.py) is the
+same agent on `AsyncAnthropic`, streaming its replies and running tool calls concurrently. The lines
+that connect them are marked `# agentflight`.
 
 ## How replay works
 
@@ -192,7 +202,7 @@ This keeps the demo offline, free and identical on every machine. Set the model 
 ```bash
 agentflight serve [--port 7400]    # API + UI
 agentflight seed                   # replace the database with demo runs
-agentflight worker myapp.support   # replay and fork runs for an app's agents
+agentflight worker myapp.support   # replay and fork runs for an app's agents (several apps: list them)
 agentflight replay run-abc123.json [--app myapp.support]  # replay a tape; exits 1 if it diverges
 ```
 
@@ -215,7 +225,8 @@ run. Exported evalgate suites run with
 | POST | `/api/agents/{name}/runs` | Run a bundled agent live and record it |
 | GET | `/api/jobs/{id}` | A queued replay or fork, and its result |
 | POST | `/api/worker/claim`, `/api/worker/jobs/{id}/complete` | For workers |
-| POST | `/mock/v1/chat/completions` | OpenAI-compatible stand-in model used by the example app |
+| POST | `/mock/v1/chat/completions` | OpenAI-shaped stand-in model used by the example apps (streams too) |
+| POST | `/mock/anthropic/v1/messages` | Anthropic-shaped stand-in model |
 
 Replays and forks of connected apps return `202` with a job instead of a run.
 
@@ -229,14 +240,15 @@ src/agentflight/
   sdk.py        wrap(), @tool, @agent, run(): connect an existing app
   worker.py     claims replay and fork jobs and runs them next to the app's code
   openai_format.py  OpenAI payloads to and from the canonical step shape
-  mockllm.py    the scripted model behind an OpenAI-compatible endpoint
+  anthropic_format.py  Anthropic payloads to and from the canonical step shape
+  mockllm.py    the scripted model behind OpenAI- and Anthropic-shaped endpoints
   diff.py       step alignment between two runs
   export.py     tape JSON and evalgate suites
   store.py      SQLite (data/agentflight.db)
   server.py     FastAPI
   llm.py        scripted and OpenAI-compatible model clients
   examples/support.py  the demo agent
-examples/pinecrest_app/  the same agent as an ordinary OpenAI-SDK app, connected with the SDK
+examples/pinecrest_app/  the same agent as ordinary OpenAI- and Anthropic-SDK apps, connected with the SDK
 ui/             Vite + React + TypeScript, Motion, Lucide
 tests/          pytest
 ```
@@ -249,8 +261,9 @@ make test   # pytest + TypeScript type check
 
 ## Limits
 
-- The SDK is Python and sync only. It wraps OpenAI-style chat completions, without streaming; Anthropic's
-  SDK and async clients aren't wrapped yet. Model calls made through other clients aren't recorded.
+- The SDK is Python only. It wraps OpenAI-style chat completions and Anthropic messages; other APIs
+  (OpenAI's Responses API, `with_raw_response`, `messages.stream(output_format=...)`, LangChain's own
+  clients) aren't recorded. Streams record the first choice only (`n > 1` keeps choice 0).
 - Replay is exact only if everything nondeterministic goes through a wrapped client or a `@tool`.
   Tools should take and return JSON data.
 - A connected app's runs can be replayed and forked only while a worker for it is running.
